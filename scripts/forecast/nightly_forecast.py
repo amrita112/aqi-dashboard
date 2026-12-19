@@ -43,7 +43,6 @@ Env vars: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -67,7 +66,8 @@ from scripts.forecast.model import (  # noqa: E402
     predict,
 )
 from scripts.forecast.refit_params import APP_TO_ANALYSIS, MIN_HISTORY_DAYS  # noqa: E402
-from scripts.ingest.lib.config import TARGET_STATIONS_PATH, ist_today  # noqa: E402
+from scripts.ingest.lib.config import ist_today  # noqa: E402
+from scripts.ingest.lib.manifest import is_authoritative, load_target_stations  # noqa: E402
 from scripts.ingest.lib.supabase_client import make_client  # noqa: E402
 
 DEFAULT_HORIZON_DAYS = 7
@@ -352,7 +352,10 @@ def main() -> None:
           f"pollutants={args.pollutants}, dry_run={args.dry_run}")
 
     client = make_client()
-    manifest = json.loads(TARGET_STATIONS_PATH.read_text())
+    # Which stations to forecast: the same list the ingest uses (the Supabase
+    # table the weekly bootstrap writes; the JSON file only as a fallback).
+    manifest = load_target_stations(client)
+    print(f"  {len(manifest['stations'])} stations in the list")
     city_of = {s["monitor_id"]: APP_TO_ANALYSIS.get(s["city"], s["city"])
                for s in manifest["stations"]}
 
@@ -453,10 +456,24 @@ def main() -> None:
         written += len(chunk)
     print(f"\n  forecast_daily: {written} rows upserted")
 
-    # Monitors that have left the manifest (sensors gone stale) keep the
-    # future rows of their last run, and the app would go on serving them as
-    # if current (audit §7.8). Delete only rows for today onwards: past rows
-    # stay, because the bias correction scores them.
+    remove_departed(client, manifest, today)
+
+
+def remove_departed(client, manifest: Dict[str, Any], today: date) -> List[str]:
+    """Delete future forecasts of monitors that have left the station list.
+
+    Monitors that have left the manifest (sensors gone stale) keep the future
+    rows of their last run, and the app would go on serving them as if current
+    (audit §7.8). Only rows for today onwards go: past rows stay, because the
+    bias correction scores them.
+
+    Skipped when the list is the fallback JSON file. That file can be weeks
+    old, so a station it lacks may simply be new, and its forecasts valid.
+    """
+    if not is_authoritative(manifest):
+        print("  forecast_daily: clean-up of departed monitors SKIPPED "
+              "(station list is the fallback file, which may be out of date)")
+        return []
     live = {s["monitor_id"] for s in manifest["stations"]}
     orphans = departed_monitors(client, live, today)
     for i in range(0, len(orphans), 100):
@@ -465,6 +482,7 @@ def main() -> None:
                .gte("target_date", today.isoformat()).execute())
     print(f"  forecast_daily: future rows removed for {len(orphans)} monitor(s) "
           f"no longer in the station list")
+    return orphans
 
 
 def departed_monitors(client, live: set, today: date) -> List[str]:

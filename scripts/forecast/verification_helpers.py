@@ -14,7 +14,6 @@ what the app serves.
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 from datetime import date, timedelta
@@ -33,7 +32,7 @@ from scripts.forecast import refit_params as rp  # noqa: E402
 from scripts.forecast.baselines import (  # noqa: E402
     APP_TO_ANALYSIS_CITY, SEASON_MONTHS, load_history_from_db,
 )
-from scripts.ingest.lib.config import TARGET_STATIONS_PATH  # noqa: E402
+from scripts.ingest.lib.manifest import load_target_stations  # noqa: E402
 
 CACHE_DIR = REPO / "data" / "notebook-cache"
 
@@ -141,12 +140,22 @@ def read_only_client() -> ReadOnlyClient:
 
 # ─── The station list ────────────────────────────────────────────────────────
 
+@lru_cache(maxsize=1)
+def station_manifest() -> Dict[str, Any]:
+    """The station list, from the loader nightly and the refit use.
+
+    ▶ APP CODE: scripts/ingest/lib/manifest.py · load_target_stations (the
+    Supabase table monitor_sensors; the JSON file only as a fallback). Read
+    once per session, through the client that cannot write, so every section
+    of the notebook works from one and the same list.
+    """
+    return load_target_stations(read_only_client())
+
+
 def manifest_stations() -> List[Dict[str, Any]]:
-    """scripts/ingest/target_stations.json, each station with its analysis city."""
-    stations = json.loads(TARGET_STATIONS_PATH.read_text())["stations"]
-    for s in stations:
-        s["analysis_city"] = rp.APP_TO_ANALYSIS.get(s["city"], s["city"])
-    return stations
+    """Every station in the list, with its analysis city added."""
+    return [{**s, "analysis_city": rp.APP_TO_ANALYSIS.get(s["city"], s["city"])}
+            for s in station_manifest()["stations"]]
 
 
 def monitors_by_city() -> Dict[str, List[Dict[str, Any]]]:

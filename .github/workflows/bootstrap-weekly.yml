@@ -3,8 +3,8 @@ name: Bootstrap stations (weekly refresh)
 # Runs Sundays 04:30 UTC to refresh the station/sensor list from the latest
 # OpenAQ station roster in the target cities. New stations get monitor rows
 # created in Supabase, and the sensor list is written to the Supabase table
-# monitor_sensors (migration 32), which the daily + recent-readings ingest
-# jobs read on their next run.
+# monitor_sensors (migration 32), which the ingest jobs, the nightly
+# forecast and the monthly refit read on their next run.
 #
 # Until Nov 2026 this job committed scripts/ingest/target_stations.json back
 # to main instead. main now only accepts changes through pull requests, so

@@ -9,12 +9,12 @@ What it does:
   4. Ensure each surviving station exists in the Supabase `monitors` table,
      with `serial_number = "openaq:{openaq_id}"` as the stable external key.
   5. Write the sensor list to the Supabase table `monitor_sensors`
-     (migration 32), which the ingest jobs read: upsert every sensor found,
+     (migration 32), which the ingest, nightly forecast and refit read: upsert every sensor found,
      delete the ones OpenAQ no longer lists. Refuses to touch anything if the
      new list is suspiciously small (see DEFAULT_MIN_SHARE_OF_EXISTING).
   6. Also write scripts/ingest/target_stations.json locally, the same list as
-     a file: the ingest falls back to it if the table cannot be read, and the
-     local analysis scripts read it. The weekly workflow no longer commits it
+     a file: those jobs fall back to it if the table cannot be read, and the
+     one-off scripts run by hand read it. The weekly workflow no longer commits it
      (main refuses direct pushes), so the copy in git is not kept current.
 
 Run from the repo root (module mode — the script uses absolute imports

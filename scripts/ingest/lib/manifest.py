@@ -1,5 +1,5 @@
 """
-The station/sensor list ("manifest") the ingest jobs work from.
+The station/sensor list ("manifest") the ingest and forecast jobs work from.
 
 WHAT IT IS. For every station we ingest: its OpenAQ location id, name,
 coordinates, city, our monitor id, and the OpenAQ sensors (one per pollutant)
@@ -31,8 +31,14 @@ falls back to the JSON file and prints a clear WARNING. That keeps the ingest
 running exactly as before during the changeover, and keeps local runs without
 Supabase credentials working.
 
-Scripts that only run locally for analysis (scripts/forecast/*,
-scripts/ingest/historical/*) still read the JSON file directly.
+WHO USES IT. Every scheduled job that needs the list: the two ingest jobs, the
+nightly forecast and the monthly refit. A job that DELETES rows for stations
+missing from the list must check is_authoritative() first: the fallback file
+may be old, and a station missing from an old file has not necessarily closed.
+
+One-off scripts run by hand (scripts/forecast/load_history.py and
+archive_history.py, scripts/ingest/historical/*) still read the JSON file
+directly.
 """
 
 from __future__ import annotations
@@ -134,6 +140,15 @@ def load_from_file(path=TARGET_STATIONS_PATH) -> Dict[str, Any]:
         manifest = json.load(f)
     manifest["loaded_from"] = "file"
     return manifest
+
+
+def is_authoritative(manifest: Dict[str, Any]) -> bool:
+    """True only if this list came from Supabase, i.e. is the current one.
+
+    The test to pass before deleting anything on the grounds that a station is
+    no longer listed. False for the JSON file, whatever the reason it was used.
+    """
+    return manifest.get("loaded_from") == "supabase"
 
 
 def load_target_stations(client=None, *, path=TARGET_STATIONS_PATH,

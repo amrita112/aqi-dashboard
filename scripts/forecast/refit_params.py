@@ -57,7 +57,7 @@ from scripts.forecast.baselines import (  # noqa: E402
 )
 from scripts.forecast.model import EFFECTIVE_HORIZONS  # noqa: E402
 from scripts.forecast.station_map import build_monitor_to_xkdr  # noqa: E402
-from scripts.ingest.lib.config import TARGET_STATIONS_PATH  # noqa: E402
+from scripts.ingest.lib.manifest import is_authoritative, load_target_stations  # noqa: E402
 from scripts.ingest.lib.supabase_client import make_client  # noqa: E402
 
 # Our city names differ from XKDR's. config.py says "Delhi NCR" and
@@ -259,7 +259,11 @@ def main() -> None:
 
     print(f"Refit: pollutants={args.pollutants} dry_run={args.dry_run}")
 
-    manifest = json.loads(TARGET_STATIONS_PATH.read_text())
+    # Which stations to fit: the same list the ingest and the nightly forecast
+    # use (the Supabase table the weekly bootstrap writes; the JSON file only
+    # as a fallback, e.g. a local dry run without credentials).
+    manifest = load_target_stations()
+    print(f"  {len(manifest['stations'])} stations in the list")
 
     # Map each of our monitors to the XKDR station_id that holds its history.
     # Without this every station silently falls back to the city curve, which
@@ -386,21 +390,35 @@ def main() -> None:
             written += len(chunk)
         print(f"  {table}: {written} rows upserted")
 
-    # Monitors drop out of the manifest when their sensors go stale, which
-    # leaves their fitted rows behind. Harmless -- nightly_forecast iterates
-    # the manifest, not this table -- but worth surfacing so the count does
-    # not quietly drift away from the station list.
+    report_orphans(client, manifest, args.prune_orphans)
+
+
+def report_orphans(client, manifest: Dict[str, Any], prune: bool) -> List[str]:
+    """Report (and with `prune`, delete) fitted rows of unlisted monitors.
+
+    Monitors drop out of the manifest when their sensors go stale, which
+    leaves their fitted rows behind. Harmless -- nightly_forecast iterates the
+    manifest, not this table -- but worth surfacing so the count does not
+    quietly drift away from the station list.
+
+    Never deletes when the list is the fallback JSON file: that file can be
+    weeks old, so a station it lacks may simply be new.
+    """
     live = {st["monitor_id"] for st in manifest["stations"]}
     existing = client.table("forecast_params").select("monitor_id").execute().data or []
     orphans = sorted({r["monitor_id"] for r in existing if r["monitor_id"] not in live})
     if orphans:
         print(f"  forecast_params: {len(orphans)} monitor(s) no longer in the "
               f"manifest still have fitted rows")
-        if args.prune_orphans:
+        if prune and not is_authoritative(manifest):
+            print("    NOT pruned: the station list is the fallback file, "
+                  "which may be out of date")
+        elif prune:
             client.table("forecast_params").delete().in_("monitor_id", orphans).execute()
             print(f"    pruned (--prune-orphans)")
         else:
             print(f"    left in place; re-run with --prune-orphans to remove")
+    return orphans
 
 
 if __name__ == "__main__":
