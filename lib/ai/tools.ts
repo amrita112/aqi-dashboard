@@ -16,19 +16,19 @@ import type { ToolDefinition } from "@/lib/ai/provider";
 import {
   nearestMonitors,
   resolveLocation,
-  getCurrent,
-  getForecast,
-  getHistory,
+  getCurrentMany,
+  getForecastMany,
+  averageForecastDays,
+  getHistoryMany,
   meanAcross,
   DataError,
-  MAX_STATIONS_PER_CITY_QUERY,
   type HistoryPoint,
+  type MonitorRow,
+  type NearbyMonitor,
   type ResolvedLocation,
 } from "@/lib/api/data";
-import { cityMinStations } from "@/lib/api/place";
+import { resolveCity, minStationsOf } from "@/lib/api/place";
 import type { ForecastDay } from "@/lib/api/forecast";
-import { bandFor } from "@/lib/api/forecast";
-import { DEFAULT_SCALE } from "@/lib/types";
 import { computeSubIndex, getAqiLabel } from "@/lib/aqi-utils";
 import { istToday, toIstClock, toIstHour } from "@/lib/api/time";
 import { searchNominatim } from "@/lib/api/nominatim";
@@ -188,6 +188,15 @@ async function resolveFor(
 ): Promise<ResolvedLocation | null> {
   const asked = text.trim();
   const named = asked ? await resolveLocation(supabase, asked) : null;
+  // A CITY means the whole city: every active monitoring station filed under
+  // it, the same stations the app's city average uses (resolveCity). This
+  // used to answer from the first 8 stations in table order -- not even the
+  // central ones -- and on 23 Nov 2026 it answered "no history" for Delhi
+  // NCR's last 30 days of PM2.5, while the app charted 26 of them.
+  if (named?.kind === "city") {
+    const pool = await resolveCity(supabase, named.city);
+    return { ...named, monitors: pool.monitors };
+  }
   if (named) return named;
 
   // THE PERSON'S OWN PLACE, by name or by leaving the location out.
@@ -260,9 +269,79 @@ function notFound(location: string): ToolResult {
   };
 }
 
-/** Cap the fan-out: a city question must not become 73 station queries. */
-function sample(loc: ResolvedLocation) {
-  return loc.monitors.slice(0, MAX_STATIONS_PER_CITY_QUERY);
+/**
+ * rank_places on a whole city ranks EVERY station (Delhi NCR: 79), but a list
+ * that long would cost tokens and draw an unreadable bar chart. Above this
+ * many, `all` holds only the RANK_EACH_END cleanest and dirtiest.
+ */
+const RANK_LIST_ALL_UP_TO = 12;
+const RANK_EACH_END = 5;
+
+/** Each station's forecast days, in the location's station order. */
+async function forecastsFor(
+  supabase: SupabaseClient,
+  monitors: MonitorRow[],
+  pollutant: string,
+  days: number,
+  opts: { includeToday?: boolean } = {},
+): Promise<ForecastDay[][]> {
+  const byStation = await getForecastMany(supabase, monitors, pollutant, days, opts);
+  return monitors.map((m) => byStation.get(m.id) ?? []);
+}
+
+/**
+ * The stations in the shape averageForecastDays wants.
+ *
+ * averageForecastDays wants each station's distance, only to list the
+ * contributing stations nearest first; these tools report just a count, so a
+ * missing distance (a whole-city lookup has none) is filled with 0.
+ */
+function withDistances(monitors: MonitorRow[], perStation: ForecastDay[][]) {
+  return monitors.map((m, i) => ({
+    monitor: { ...m, distance_km: (m as Partial<NearbyMonitor>).distance_km ?? 0 },
+    days: perStation[i],
+  }));
+}
+
+/** averageForecastDays is asked for exactly one day by the two hourly tools. */
+const ONE_DAY = 1;
+
+/**
+ * ONE DAY averaged across stations EXACTLY as the app's forecast chart does it.
+ *
+ * best_hour and rest_of_today each answer about a single date (tomorrow's
+ * earliest row, or today). Each station's rows are cut down to that date
+ * first, so averageForecastDays cannot pick a different "first day", and then
+ * the app's own function does the averaging. That function leaves out any
+ * station that only has a seasonal estimate ("seasonal_normal", the long-run
+ * average for the date) whenever another station has a real forecast, and
+ * labels the result "seasonal_normal" only when none does. The hourly curve,
+ * the day value, the mode and the headline therefore match the chart.
+ *
+ * Returns null when no station has a row for that date.
+ */
+function averageOneDay(
+  monitors: MonitorRow[],
+  perStation: ForecastDay[][],
+  pollutant: string,
+  date: string,
+): { day: ForecastDay; stationsUsed: number } | null {
+  const onDate = perStation.map((days) => days.filter((d) => d.target_date === date));
+  const averaged = averageForecastDays(withDistances(monitors, onDate), ONE_DAY, pollutant);
+  if (!averaged || !averaged.value.length) return null;
+  return { day: averaged.value[0], stationsUsed: averaged.stations.length };
+}
+
+/** Each station's daily history, in the location's station order. */
+async function historiesFor(
+  supabase: SupabaseClient,
+  monitors: MonitorRow[],
+  pollutant: string,
+  from: string,
+  to: string,
+): Promise<HistoryPoint[][]> {
+  const byStation = await getHistoryMany(supabase, monitors, pollutant, from, to);
+  return monitors.map((m) => byStation.get(m.id) ?? []);
 }
 
 function daysAgo(n: number): string {
@@ -307,19 +386,21 @@ const MAX_SERIES_POINTS = 30;
  * OpenAQ lost hours for most stations, a "Mumbai average" could rest on one
  * station -- and on 18 Oct 2026 that one station read 297 µg/m³ against ~60
  * elsewhere, which an answer then charted as a city-wide spike. Trends already
- * drops such days for city views (cityMinStations, CITY_MIN_REPORTING_SHARE);
- * this applies the same rule here. Points and named stations are not filtered,
- * as on Trends: they describe a neighbourhood, not a city.
+ * drops such days for city views (CITY_MIN_REPORTING_SHARE); this applies the
+ * same rule here. Points and named stations are not filtered, as on Trends:
+ * they describe a neighbourhood, not a city.
+ *
+ * The minimum is 10% of the city's stations, which are now exactly the
+ * stations asked (loc.monitors, from resolveCity) -- the same pool on both
+ * sides of the rule, as on Trends.
  */
-export async function wellCoveredHistory(
-  supabase: SupabaseClient,
+export function wellCoveredHistory(
   loc: ResolvedLocation,
   perStation: HistoryPoint[][],
-): Promise<{ rows: HistoryPoint[]; daysDropped: number }> {
+): { rows: HistoryPoint[]; daysDropped: number } {
   const rows = perStation.flat();
   if (loc.kind !== "city") return { rows, daysDropped: 0 };
-  // The city-wide minimum, but never more than the stations actually sampled.
-  const need = Math.min((await cityMinStations(supabase, loc.city)) ?? 1, perStation.length);
+  const need = minStationsOf(loc.monitors.length);
   const stationsOn = new Map<string, number>();
   for (const series of perStation) {
     for (const d of Array.from(new Set(series.map((p) => p.date)))) {
@@ -463,9 +544,11 @@ async function runTool(
     case "current_aqi": {
       const loc = await resolveFor(supabase, String(args.location ?? ""), ctx);
       if (!loc) return notFound(String(args.location ?? ""));
-      const readings = (
-        await Promise.all(sample(loc).map((m) => getCurrent(supabase, m)))
-      ).filter((r): r is NonNullable<typeof r> => r !== null);
+      // One request for every station (getCurrentMany), not two per station.
+      const current = await getCurrentMany(supabase, loc.monitors);
+      const readings = loc.monitors
+        .map((m) => current.get(m.id) ?? null)
+        .filter((r): r is NonNullable<typeof r> => r !== null);
       if (!readings.length) {
         return { location: loc.label, error: "no_recent_data", message: "No readings held for this place." };
       }
@@ -516,81 +599,72 @@ async function runTool(
       if (!loc) return notFound(String(args.location ?? ""));
       const pollutant = measureFor(args, ctx);
       const days = Math.min(7, Math.max(1, Number(args.days ?? 1)));
-      const perStation = await Promise.all(
-        sample(loc).map((m) => getForecast(supabase, m, pollutant, days)),
-      );
-      const usable = perStation.filter((d) => d.length);
-      if (!usable.length) {
+      const perStation = await forecastsFor(supabase, loc.monitors, pollutant, days);
+
+      // THE APP'S OWN AVERAGING, so the answer and the forecast chart cannot
+      // disagree. This tool used to average the stations itself and kept
+      // every one of them, including stations that only had a seasonal
+      // estimate ("seasonal_normal", the long-run average for the date). The
+      // chart (/api/forecast) drops those whenever a neighbour has a real
+      // forecast, because blending the long-run average in pulls tomorrow's
+      // prediction toward "a typical day". Calling the same function, on the
+      // same rows (getForecastMany, which already expands each row with
+      // expandDay exactly as the chart's route does), gives the same numbers.
+      const averaged = averageForecastDays(withDistances(loc.monitors, perStation), days, pollutant);
+      if (!averaged) {
         return { location: loc.label, error: "no_forecast", message: "No forecast stored for this place yet." };
       }
-      const byDay = [];
-      // Matched by DATE, not position: day i of one station is not day i of
-      // another when a station is missing a row (audit §7.4).
-      const dates = Array.from(new Set(usable.flatMap((d) => d.map((x) => x.target_date))))
-        .sort()
-        .slice(0, days);
-      for (const date of dates) {
-        const slice = usable
-          .map((d) => d.find((x) => x.target_date === date))
-          .filter((x): x is ForecastDay => Boolean(x));
-        if (!slice.length) continue;
-        // If ANY station is serving the seasonal normal, say so rather than
-        // hiding it behind an average that looks like a prediction.
-        const modes = new Set(slice.map((d) => d.mode));
-        const dayValue = meanAcross(slice.map((d) => d.value));
-        byDay.push({
-          date: slice[0].target_date,
-          date_label: `${describeDay(slice[0].target_date)} (${humanDate(slice[0].target_date)})`,
-          value: dayValue,
-          band: pollutant === "aqi" && dayValue !== null ? getAqiLabel(dayValue) : null,
-          // Averaged across stations, same as `value`. Carried so the chart can
-          // show the within-day swing, which is the half of the model a daily
-          // line throws away -- these cities move by a factor of two inside a
-          // day. The model is told not to recite it.
-          hourly: Array.from({ length: 24 }, (_, hour) => {
-            const v = meanAcross(
-              slice.map((d) => d.hourly?.[hour]?.value ?? NaN),
-            );
-            return v === null ? null : Math.round(v);
-          }),
-          mode: modes.has("forecast")
-            ? "forecast"
-            : modes.has("outlook")
-              ? "outlook"
-              : "seasonal_normal",
-          // The band of the AVERAGED value, not of whichever station came
-          // first (audit §6.3) -- the same rule averageForecastDays follows.
-          band_label: dayValue !== null ? bandFor(pollutant, dayValue, DEFAULT_SCALE).label : null,
-          // The stalest contributor: an average is only as current as its
-          // oldest input.
-          data_age_days: slice.reduce<number | null>(
-            (worst, d) =>
-              d.data_age_days === null ? worst : Math.max(worst ?? 0, d.data_age_days),
-            null,
-          ),
-        });
-      }
-      return { location: loc.label, pollutant, stations_used: usable.length, days: byDay };
+
+      // The SAME compact shape as before, so the model's prompt does not grow:
+      // one entry per day, the hourly curve as 24 rounded numbers.
+      const byDay = averaged.value.map((d) => ({
+        date: d.target_date,
+        date_label: `${describeDay(d.target_date)} (${humanDate(d.target_date)})`,
+        value: d.value,
+        band: pollutant === "aqi" ? getAqiLabel(d.value) : null,
+        // Averaged across the same stations as `value`. Carried so the chart
+        // can show the within-day swing, which is the half of the model a
+        // daily line throws away -- these cities move by a factor of two
+        // inside a day. The model is told not to recite it.
+        hourly: Array.from({ length: 24 }, (_, hour) => {
+          const v = d.hourly?.[hour]?.value;
+          return v === null || v === undefined || !Number.isFinite(v) ? null : Math.round(v);
+        }),
+        // "seasonal_normal" only when NO station had a real forecast for this
+        // day; then the number is the seasonal average and the model must say
+        // so (see the tool description).
+        mode: d.mode,
+        // The band of the AVERAGED value (audit §6.3), recomputed by
+        // averageForecastDays on the app's scale.
+        band_label: d.band.label,
+        // Averaged over the contributing stations, as the app's chart and its
+        // data-quality note do, so both describe the same input age.
+        data_age_days: d.data_age_days,
+      }));
+      // The stations that actually fed the numbers: a seasonal-only station
+      // that was left out is not counted.
+      return { location: loc.label, pollutant, stations_used: averaged.stations.length, days: byDay };
     }
 
     case "best_hour": {
       const loc = await resolveFor(supabase, String(args.location ?? ""), ctx);
       if (!loc) return notFound(String(args.location ?? ""));
       const pollutant = measureFor(args, ctx);
-      const forecasts = await Promise.all(
-        sample(loc).map((m) => getForecast(supabase, m, pollutant, 1)),
-      );
+      const forecasts = await forecastsFor(supabase, loc.monitors, pollutant, 1);
       // Every station's row for the SAME day -- the earliest any of them has.
       // Taking each station's first row mixed days when one lacked a row.
       const firstDate = forecasts
         .map((f) => f[0]?.target_date)
         .filter((d): d is string => Boolean(d))
         .sort()[0];
-      const days = forecasts
-        .map((f) => f.find((d) => d.target_date === firstDate))
-        .filter((d): d is ForecastDay => Boolean(d));
-      if (!days.length) return { location: loc.label, error: "no_forecast" };
-      if (days.every((d) => d.hourly_is_flat)) {
+      // THE APP'S OWN AVERAGING for that day (see averageOneDay). This used to
+      // average every station's curve itself, seasonal-only ones included, and
+      // so could name a different cleanest hour than the chart shows.
+      const averaged = firstDate ? averageOneDay(loc.monitors, forecasts, pollutant, firstDate) : null;
+      if (!averaged) return { location: loc.label, error: "no_forecast" };
+      const { day, stationsUsed } = averaged;
+      // Flat only if every CONTRIBUTING station is flat, as on the chart.
+      if (day.hourly_is_flat) {
         return {
           location: loc.label,
           error: "no_hourly_profile",
@@ -598,18 +672,19 @@ async function runTool(
             "No hourly profile has been fitted for this city and month, so every hour is the same. Do not recommend a time.",
         };
       }
-      // Average the hourly curves across stations, then pick.
-      const hours = Array.from({ length: 24 }, (_, h) =>
-        meanAcross(days.map((d) => d.hourly?.[h]?.value ?? NaN)) ?? NaN,
-      );
+      // The averaged hourly curve (already averaged across the contributing
+      // stations), then pick.
+      const hours = Array.from({ length: 24 }, (_, h) => day.hourly?.[h]?.value ?? NaN);
       const best = hours.indexOf(Math.min(...hours));
       const worst = hours.indexOf(Math.max(...hours));
-      const stamp = (h: number) => toIstClock(`${days[0].target_date}T${String(h).padStart(2, "0")}:00:00+05:30`);
+      const stamp = (h: number) => toIstClock(`${day.target_date}T${String(h).padStart(2, "0")}:00:00+05:30`);
       return {
         location: loc.label,
-        date: days[0].target_date,
+        date: day.target_date,
         pollutant,
-        stations_used: days.length,
+        // Only the stations that fed the numbers; a seasonal-only station that
+        // was left out is not counted.
+        stations_used: stationsUsed,
         // The WHOLE day, so the answer can be shown as a curve. "3 pm is
         // cleanest" is not actionable on its own: the reader needs to see
         // whether the clean window lasts an hour or five, and how much worse
@@ -622,7 +697,7 @@ async function runTool(
         // THE DATE SPELLED OUT, because the model wrote "tomorrow (9 Oct)"
         // while using the 10 Oct numbers. Given only an ISO string next to the
         // word "tomorrow" in its own prompt, it reached for the wrong one.
-        date_label: `${describeDay(days[0].target_date)} (${humanDate(days[0].target_date)})`,
+        date_label: `${describeDay(day.target_date)} (${humanDate(day.target_date)})`,
         cleanest_hour_ist: best,
         cleanest_clock: stamp(best),
         cleanest_value: Math.round(hours[best]),
@@ -643,15 +718,18 @@ async function runTool(
       if (!loc) return notFound(String(args.location ?? ""));
       const pollutant = measureFor(args, ctx);
       const today = istToday();
-      const forecasts = await Promise.all(
-        sample(loc).map((m) => getForecast(supabase, m, pollutant, 1, { includeToday: true })),
-      );
+      const forecasts = await forecastsFor(supabase, loc.monitors, pollutant, 1, { includeToday: true });
       // includeToday only guarantees today is not excluded; if the nightly job
       // has not run, the first row is still tomorrow. Match the date rather
       // than trusting the position, or "today" silently becomes tomorrow --
       // which is the exact failure this tool exists to fix.
-      const days = forecasts.map((f) => f.find((d) => d.target_date === today)).filter(Boolean) as ForecastDay[];
-      if (!days.length) {
+      //
+      // Then THE APP'S OWN AVERAGING for today (see averageOneDay). This used
+      // to average every station, seasonal-only ones included, and took the
+      // first station's mode and headline, so a real forecast could be
+      // labelled a seasonal estimate or the other way round.
+      const averaged = averageOneDay(loc.monitors, forecasts, pollutant, today);
+      if (!averaged) {
         return {
           location: loc.label,
           error: "no_forecast_for_today",
@@ -674,35 +752,40 @@ async function runTool(
         };
       }
 
-      const flat = days.every((d) => d.hourly_is_flat);
+      const { day, stationsUsed } = averaged;
+      const flat = day.hourly_is_flat;
       const remaining = Array.from({ length: hoursLeft }, (_, i) => {
         const h = nowHour + i;
-        const value = meanAcross(days.map((d) => d.hourly?.[h]?.value ?? NaN));
+        const v = day.hourly?.[h]?.value;
+        const value = v === undefined || v === null || !Number.isFinite(v) ? null : v;
         return { hour_ist: h, clock: toIstClock(`${today}T${String(h).padStart(2, "0")}:00:00+05:30`), value };
       }).filter((x) => x.value !== null);
 
       if (!remaining.length) return { location: loc.label, error: "no_hourly_values" };
 
       const sorted = [...remaining].sort((a, b) => (a.value as number) - (b.value as number));
-      const dayValue = meanAcross(days.map((d) => d.value));
+      const dayValue = Number.isFinite(day.value) ? day.value : null;
       const withBand = (x: { hour_ist: number; clock: string; value: number | null }) =>
         pollutant === "aqi" && x.value !== null ? { ...x, band: getAqiLabel(x.value) } : x;
       return {
         location: loc.label,
         date: today,
         pollutant,
-        stations_used: days.length,
+        // Only the stations that fed the numbers, as in best_hour.
+        stations_used: stationsUsed,
         now_hour_ist: nowHour,
-        mode: days[0].mode,
+        // "seasonal_normal" only when NO station had a real forecast for today.
+        mode: day.mode,
         // Pass the headline through as well as the mode. The forecast tool
         // reliably gets the seasonal-normal disclosure right and this one did
         // not, and the difference between them was this string: given only
         // mode:'seasonal_normal' the model treats it as metadata, given the
         // sentence it repeats the point to the user.
-        headline: days[0].headline,
+        headline: day.headline,
         day_value: dayValue,
         day_band: dayValue === null || pollutant !== "aqi" ? null : getAqiLabel(dayValue),
-        data_age_days: days[0].data_age_days,
+        // Averaged over the contributing stations, as on the chart.
+        data_age_days: day.data_age_days,
         hours_remaining: remaining.length,
         hourly: remaining,
         // With a flat profile every hour is identical, so naming a "cleanest"
@@ -719,11 +802,11 @@ async function runTool(
       if (!loc) return notFound(String(args.location ?? ""));
       const pollutant = measureFor(args, ctx);
       const today = istToday();
-      const picks = loc.monitors.slice(0, MAX_STATIONS_PER_CITY_QUERY);
-
-      const days = await Promise.all(
-        picks.map((m) => getForecast(supabase, m, pollutant, 1, { includeToday: true })),
-      );
+      // EVERY station of the place: a whole city is ranked in full (it used
+      // to be the first 8 stations in table order, so most of Delhi NCR could
+      // never be named as cleanest or dirtiest).
+      const picks = loc.monitors;
+      const days = await forecastsFor(supabase, picks, pollutant, 1, { includeToday: true });
       const ranked: { station: string; value: number; band: string | null; mode: string }[] = [];
       picks.forEach((m, i) => {
         const d = days[i].find((x) => x.target_date === today) ?? days[i][0];
@@ -753,7 +836,16 @@ async function runTool(
         // and the worst, and twenty rows of middle would only cost tokens.
         cleanest: ranked.slice(0, 3),
         dirtiest: ranked.slice(-3).reverse(),
-        all: ranked,
+        // The whole ranking for a few stations; for a big city only both ends
+        // (see RANK_LIST_ALL_UP_TO), cleanest first either way.
+        all:
+          ranked.length <= RANK_LIST_ALL_UP_TO
+            ? ranked
+            : [...ranked.slice(0, RANK_EACH_END), ...ranked.slice(-RANK_EACH_END)],
+        all_is:
+          ranked.length <= RANK_LIST_ALL_UP_TO
+            ? "every ranked station"
+            : `the ${RANK_EACH_END} cleanest and the ${RANK_EACH_END} dirtiest of ${ranked.length} stations`,
         note: "Only places with a monitoring station appear here. A neighbourhood with no station cannot be ranked.",
       };
     }
@@ -766,10 +858,8 @@ async function runTool(
       // someone reading AQI on every other screen.
       const pollutant = measureFor(args, ctx);
       const days = Math.min(365, Math.max(1, Number(args.days ?? 7)));
-      const series = await Promise.all(
-        sample(loc).map((m) => getHistory(supabase, m, pollutant, daysAgo(days), istToday())),
-      );
-      const { rows: flat, daysDropped } = await wellCoveredHistory(supabase, loc, series);
+      const series = await historiesFor(supabase, loc.monitors, pollutant, daysAgo(days), istToday());
+      const { rows: flat, daysDropped } = wellCoveredHistory(loc, series);
       if (!flat.length) return { location: loc.label, error: "no_history" };
       const mean = meanAcross(flat.map((d) => d.mean));
       return {
@@ -806,12 +896,9 @@ async function runTool(
         [args.location_a, args.location_b].map(async (raw) => {
           const loc = await resolveFor(supabase, String(raw ?? ""), ctx);
           if (!loc) return { input: String(raw ?? ""), error: "unknown_location" as const };
-          const { rows: series } = await wellCoveredHistory(
-            supabase,
+          const { rows: series } = wellCoveredHistory(
             loc,
-            await Promise.all(
-              sample(loc).map((m) => getHistory(supabase, m, pollutant, daysAgo(days), istToday())),
-            ),
+            await historiesFor(supabase, loc.monitors, pollutant, daysAgo(days), istToday()),
           );
           const mean = meanAcross(series.map((d) => d.mean));
           return {

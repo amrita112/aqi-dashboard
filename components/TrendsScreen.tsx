@@ -26,15 +26,33 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import {
+  areaFromStations,
   loadPrefs,
   MEASUREMENT_COPY,
+  savePrefs,
   type Measurement,
   type Prefs,
 } from "@/lib/prefs";
 import { APP_NAME } from "@/lib/brand";
 import ShareButton from "@/components/ShareButton";
 import { chartImage } from "@/lib/chart-image";
-import { SEE_YOUR_AREA, listNames } from "@/lib/share";
+import { SEE_YOUR_AREA } from "@/lib/share";
+import {
+  areaUnknownLabel,
+  climateNote,
+  nearLabel,
+  stationsNote,
+  trendsShareText,
+  yearSpan,
+} from "@/lib/public-label";
+import {
+  PETITION_PATH,
+  SAME_STATIONS_LINK_TEXT,
+  sameStationSet,
+  sameStationsMessage,
+  stationIdsOf,
+} from "@/lib/same-stations";
+import ClimateChart, { type ClimateAnswer } from "@/components/ClimateChart";
 import TrendsChart, {
   SERIES_COLORS,
   type HoverReading,
@@ -63,6 +81,17 @@ interface Day {
   band_high: number | null;
   mode: string;
   hourly: { hour: number; value: number; band_low: number | null; band_high: number | null }[] | null;
+}
+
+/**
+ * The part of a forecast response's `meta` that says which stations answered
+ * (built by placeMeta in lib/api/place.ts). Kept per place so a SHARED chart
+ * can say "3 monitoring stations within 2.1 km" without another request.
+ */
+interface StationsMeta {
+  stations_used?: number;
+  furthest_km?: number;
+  stations?: { name: string; monitor_id?: string }[];
 }
 
 interface HistoryRow {
@@ -139,6 +168,22 @@ function Readout({ reading }: { reading: HoverReading | null }) {
   );
 }
 
+/**
+ * Said in a comparison card instead of drawing a second, identical line, when
+ * both places use exactly the same monitoring stations (lib/same-stations.ts).
+ */
+function SameStationsWarning({ count }: { count: number }) {
+  return (
+    <p className="mt-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900">
+      {sameStationsMessage(count)}{" "}
+      <Link href={PETITION_PATH} className="font-medium underline">
+        {SAME_STATIONS_LINK_TEXT}
+      </Link>
+      .
+    </p>
+  );
+}
+
 /** "9 Oct" */
 function humanDate(iso: string): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
@@ -176,14 +221,34 @@ export default function TrendsScreen() {
    * the monitoring network's. Both used to be drawn as "Nothing was measured".
    */
   const [historyErrors, setHistoryErrors] = useState<Record<string, string | null>>({});
+  /** Per place: which stations the forecast came from (for the share text). */
+  const [stationMetas, setStationMetas] = useState<Record<string, StationsMeta | null>>({});
+  /** Per place: which stations the daily history came from (same shape). */
+  const [historyMetas, setHistoryMetas] = useState<Record<string, StationsMeta | null>>({});
+  /**
+   * Per place: the Historical trends answer, reported by ClimateChart once
+   * loaded, for the share message and the same-stations check.
+   */
+  const [climateAnswers, setClimateAnswers] = useState<Record<string, ClimateAnswer>>({});
   const [error, setError] = useState<string | null>(null);
   /** Which pill is open for editing, or null. */
   const [editing, setEditing] = useState<number | null>(null);
+  /**
+   * Whether the History card shows Historical trends (the yearly pattern,
+   * month by month) instead of the last 7 or 30 days. A separate flag rather
+   * than a third value of hRange, so switching to it does not refetch the
+   * daily history, and switching back returns to the range last chosen.
+   * Off until chosen, so the climate requests are only made by someone who
+   * wants the long view.
+   */
+  const [climateView, setClimateView] = useState(false);
   const [fHover, setFHover] = useState<HoverReading | null>(null);
   const [hHover, setHHover] = useState<HoverReading | null>(null);
   /** The two charts, captured as images when shared. */
   const forecastChartRef = useRef<HTMLDivElement>(null);
   const historyChartRef = useRef<HTMLDivElement>(null);
+  /** The Historical trends plot (ClimateChart's plotRef), for its share image. */
+  const climateChartRef = useRef<HTMLDivElement>(null);
   /**
    * Which round of loading is current. Switching pollutant or range while
    * answers are still coming back let a late answer for the OLD choice land
@@ -248,6 +313,8 @@ export default function TrendsScreen() {
         [place.key]: hh && !hh.error && Array.isArray(hh.data) ? hh.data : null,
       }));
       setForecasts((prev) => ({ ...prev, [place.key]: fr?.error ? [] : (fr?.data?.days ?? []) }));
+      setStationMetas((prev) => ({ ...prev, [place.key]: fr?.error ? null : (fr?.meta ?? null) }));
+      setHistoryMetas((prev) => ({ ...prev, [place.key]: hr?.error ? null : (hr?.meta ?? null) }));
       setHistories((prev) => ({
         ...prev,
         [place.key]: hr?.error ? [] : (Array.isArray(hr?.data) ? hr.data : []),
@@ -269,6 +336,9 @@ export default function TrendsScreen() {
     setHistories({});
     setHourlies({});
     setHistoryErrors({});
+    setStationMetas({});
+    setHistoryMetas({});
+    setClimateAnswers({});
     // THE READING BELONGS TO THE CHART THAT WAS THERE. Switching pollutant,
     // range or place left the last one standing: an AQI figure of 203 sitting
     // above a PM2.5 axis that tops out at 150, which reads as a wrong number
@@ -435,6 +505,65 @@ export default function TrendsScreen() {
       : `${humanDate(days[0].target_date)} – ${humanDate(days[days.length - 1].target_date)}`;
   }, [forecasts, places]);
 
+  // ── Two places, the same monitoring stations? ──────────────────────────
+  // Each card checks the stations ITS answer came from (lib/same-stations.ts):
+  // when they are exactly the same set, the two lines would be identical, so
+  // only the first place is drawn and the card says why. `same*` is the
+  // number of shared stations, or 0 when the places differ.
+  const chosen = places.filter((pl) => Object.keys(pl.query).length > 0);
+  const sharedCount = (a: string[] | null | undefined, b: string[] | null | undefined): number =>
+    chosen.length === 2 && sameStationSet(a, b) ? new Set(a).size : 0;
+  const forecastSame = sharedCount(
+    stationIdsOf(stationMetas[chosen[0]?.key]),
+    stationIdsOf(stationMetas[chosen[1]?.key]),
+  );
+  const historySame = sharedCount(
+    stationIdsOf(historyMetas[chosen[0]?.key]),
+    stationIdsOf(historyMetas[chosen[1]?.key]),
+  );
+  const climateSame = sharedCount(
+    climateAnswers[chosen[0]?.key]?.data?.monitor_ids,
+    climateAnswers[chosen[1]?.key]?.data?.monitor_ids,
+  );
+  // What each card draws: the first place only, when the two coincide.
+  const forecastShown = forecastSame ? forecastSeries.filter((s) => s.key === chosen[0].key) : forecastSeries;
+  const historyShown = historySame ? historySeries.filter((s) => s.key === chosen[0].key) : historySeries;
+
+  /**
+   * OLDER INSTALLS: SAVE THE AREA NAME ONCE IT IS KNOWN.
+   *
+   * Installs set up before 22 Nov 2026 saved only the person's own name for
+   * their place. The forecast answer for "my place" lists the stations it
+   * used, nearest first, so the first one's area is the same thing Setup now
+   * saves. Storing it here means the next visit has it from the start. It
+   * changes nothing on screen — only what a shared chart calls the place.
+   */
+  useEffect(() => {
+    if (!prefs || prefs.anchor.area) return;
+    const area = areaFromStations(stationMetas.mine?.stations ?? []);
+    if (!area) return;
+    const saved = savePrefs({
+      city: prefs.city,
+      anchor: { ...prefs.anchor, area },
+      measurement: prefs.measurement,
+      threshold: prefs.threshold,
+    });
+    if (saved) setPrefs(saved);
+  }, [prefs, stationMetas]);
+
+  /**
+   * The name a SHARED chart uses for a place — never the on-screen label,
+   * which can be the person's nickname. Order of preference: the area saved
+   * with the place; the nearest station the server reported; "A
+   * neighbourhood in <city>".
+   */
+  const sharedName = (pl: TrendsPlace): string => {
+    if (pl.publicLabel) return pl.publicLabel;
+    const city = prefs?.city ?? "";
+    const area = areaFromStations(stationMetas[pl.key]?.stations ?? []);
+    return area ? nearLabel(area, city) : areaUnknownLabel(city);
+  };
+
   /**
    * A chart card as an image: the chart only, with its own heading naming the
    * places (in their line colours) and the measure, since the pills that say
@@ -454,22 +583,74 @@ export default function TrendsScreen() {
       // been replaced since (a new range, a new place).
       const node = chartRef.current;
       const shown = series.filter((s) => s.points.some((pt) => pt.value !== null));
+      // PUBLIC NAMES ONLY from here on. The series carry the on-screen labels
+      // (possibly "Home" or a street address the person typed); the image and
+      // message get the names we built instead. Matched by key, which is the
+      // same for a series and the place it was drawn from.
+      const named = shown.map((s) => {
+        const pl = places.find((p) => p.key === s.key);
+        const meta = stationMetas[s.key];
+        return {
+          color: s.color,
+          label: pl ? sharedName(pl) : areaUnknownLabel(prefs?.city ?? ""),
+          // The stations note only for a neighbourhood; a city average is
+          // already labelled as one, and "79 monitoring stations within N km" there
+          // would be noise.
+          note: pl && !pl.key.startsWith("city:") ? stationsNote(meta?.stations_used, meta?.furthest_km) : null,
+        };
+      });
       const image = node
         ? await chartImage(node, {
             title,
             subtitle: unit ? `PM2.5 (${unit})` : "AQI",
-            legend: shown.map((s) => ({ label: s.label, color: s.color })),
+            legend: named.map((n) => ({ label: n.label, color: n.color })),
           })
         : null;
       // Says what the picture is, so it reads on its own in a chat. Names only
-      // the places already in the picture's legend.
-      const where = listNames(shown.map((s) => s.label));
+      // the places already in the picture's legend, plus how many stations
+      // each neighbourhood is averaged over.
       return {
-        text: `${lead}${where ? ` for ${where}` : ""}, from AirGyaan. ${SEE_YOUR_AREA}`,
+        text: trendsShareText(lead, named, SEE_YOUR_AREA),
         image,
         fileName,
       };
     };
+
+  /**
+   * Historical trends as an image and message. Built like shareChart, but
+   * from the climate answers (years and monitoring stations per place)
+   * rather than a series of dates. Public names only, as above.
+   */
+  const shareClimate = async () => {
+    const node = climateChartRef.current;
+    const shown = chosen
+      .map((pl) => ({ pl, color: SERIES_COLORS[places.indexOf(pl)] ?? "#5c6b73" }))
+      .filter(({ pl }) => !(climateSame && pl.key === chosen[1]?.key))
+      .filter(({ pl }) => (climateAnswers[pl.key]?.data?.n_years ?? 0) > 0);
+    const named = shown.map(({ pl, color }) => {
+      const a = climateAnswers[pl.key];
+      const d = a.data!;
+      return {
+        color,
+        label: sharedName(pl),
+        span: yearSpan(d.first_year, d.last_year),
+        note: climateNote(d.n_years, d.first_year, d.last_year, a.stationsUsed, a.furthestKm, pl.key.startsWith("city:")),
+      };
+    });
+    const image = node
+      ? await chartImage(node, {
+          title: "Historical trends · month by month",
+          subtitle: `${unit ? `PM2.5 (${unit})` : "AQI"} · the average day, median over years`,
+          // The years in the legend, so the picture says how long a record it rests on.
+          legend: named.map((n) => ({ label: n.span ? `${n.label} (${n.span})` : n.label, color: n.color })),
+        })
+      : null;
+    return {
+      text: trendsShareText("Air quality month by month, from every year of records", named, SEE_YOUR_AREA),
+      image,
+      fileName: "airgyaan-historical-trends.png",
+    };
+  };
 
   if (!prefs) return <p className="text-gray-500">Loading…</p>;
 
@@ -507,7 +688,7 @@ export default function TrendsScreen() {
           <button
             type="button"
             onClick={() => {
-              setPlaces((prev) => [...prev, { key: "pending", label: "Choose a place", query: {} }]);
+              setPlaces((prev) => [...prev, { key: "pending", label: "Choose a place", publicLabel: null, query: {} }]);
               setEditing(1);
             }}
             className="rounded-full border border-dashed border-gray-400 px-3.5 py-2 text-sm text-gray-700"
@@ -578,7 +759,7 @@ export default function TrendsScreen() {
           <ShareButton
             build={shareChart(
               forecastChartRef,
-              forecastSeries,
+              forecastShown,
               `Air quality forecast${forecastDates ? ` · ${forecastDates}` : ""}`,
               "airgyaan-forecast.png",
               "The air quality forecast",
@@ -597,6 +778,7 @@ export default function TrendsScreen() {
             of its own, allowed to wrap, with its height reserved so the chart
             does not jump as a finger moves. */}
         <Readout reading={fHover} />
+        {forecastSame > 0 && <SameStationsWarning count={forecastSame} />}
         <div className="mt-3" ref={forecastChartRef}>
           {forecastSeries.every((s) => !s.points.length) ? (
             <p className="py-10 text-center text-sm text-gray-500">Loading…</p>
@@ -609,7 +791,7 @@ export default function TrendsScreen() {
             // the person's own setting. The home screen keeps its warning, where
             // the measure is always theirs.
             <TrendsChart
-              series={forecastSeries}
+              series={forecastShown}
               unit={unit}
               // The band means two different things depending on range, so it
               // is named for what it actually is rather than left to guess.
@@ -628,26 +810,76 @@ export default function TrendsScreen() {
           <h2 className="shrink-0 font-semibold">History</h2>
           <div className="flex items-center gap-1">
           <select
-            value={hRange}
-            onChange={(e) => setHRange(Number(e.target.value) as HistoryRange)}
+            value={climateView ? "climate" : hRange}
+            onChange={(e) => {
+              if (e.target.value === "climate") return setClimateView(true);
+              setClimateView(false);
+              setHRange(Number(e.target.value) as HistoryRange);
+            }}
             aria-label="How far back"
             className="rounded-md border border-gray-300 bg-white px-2 py-1 text-xs"
           >
             <option value={7}>7 days</option>
             <option value={30}>30 days</option>
+            <option value="climate">Historical trends</option>
           </select>
+          {/* A share button in every view, Historical trends included (its
+              image and message are built by shareClimate). */}
           <ShareButton
-            build={shareChart(
-              historyChartRef,
-              historySeries,
-              `Measured air quality · last ${hRange} days`,
-              "airgyaan-history.png",
-              `Measured air quality over the last ${hRange} days`,
-            )}
+            build={
+              climateView
+                ? shareClimate
+                : shareChart(
+                    historyChartRef,
+                    historyShown,
+                    `Measured air quality · last ${hRange} days`,
+                    "airgyaan-history.png",
+                    `Measured air quality over the last ${hRange} days`,
+                  )
+            }
           />
           </div>
         </div>
+        {/* ── Historical trends, the third option ─────────────────────────
+            The yearly pattern, month by month, from every year of records:
+            the same chart the Map tab's station card shows. Both places on
+            ONE chart, the second in blue, as the 7- and 30-day views do. */}
+        {climateView && (
+          <>
+            <p className="mt-1 text-xs text-gray-500">
+              What each month is usually like, from every year of records at the monitoring
+              stations near each place
+              {places.some((pl) => pl.key.startsWith("city:")) &&
+                " (for a city average, every monitoring station in the city)"}
+              .
+            </p>
+            {climateSame > 0 && <SameStationsWarning count={climateSame} />}
+            <div className="mt-3">
+              <ClimateChart
+                plotRef={climateChartRef}
+                onLoaded={(answers) =>
+                  setClimateAnswers(Object.fromEntries(answers.map((a) => [a.key, a])))
+                }
+                hiddenKeys={climateSame > 0 && chosen[1] ? [chosen[1].key] : undefined}
+                places={places
+                  .map((pl, idx) => ({
+                    key: pl.key,
+                    label: pl.label,
+                    query: pl.query,
+                    color: SERIES_COLORS[idx] ?? "#5c6b73",
+                  }))
+                  // Skip the "+ Compare" placeholder until a place is chosen.
+                  .filter((pl) => Object.keys(pl.query).length > 0)}
+                measurement={measurement}
+                stationWord="place"
+              />
+            </div>
+          </>
+        )}
+        {!climateView && (
+        <>
         <Readout reading={hHover} />
+        {historySame > 0 && <SameStationsWarning count={historySame} />}
         {/* WHY THERE ARE HOLES IN THIS LINE. The axis is the window asked
             for, so a day nobody measured is drawn as a gap rather than
             silently skipped — which is honest and, without a word of
@@ -661,7 +893,7 @@ export default function TrendsScreen() {
           Gaps are days with no measurement. Recent days often fill in later —
           readings reach the public feed several days after they are taken.
           {places.some((pl) => pl.key.startsWith("city:")) &&
-            " A city average is left blank when fewer than 1 in 10 of the city's monitors reported."}
+            " A city average is left blank when fewer than 1 in 10 of the city's monitoring stations reported."}
         </p>
         {/* Comparing places and only SOME failed: the chart still draws the
             others, so name the ones missing rather than leave a line absent
@@ -694,7 +926,7 @@ export default function TrendsScreen() {
             <div className="px-2 py-8 text-center text-sm text-gray-600">
               <p>Nothing was measured near this place in that window.</p>
               <p className="mt-2">
-                India has a few dozen government monitors per city, and they go
+                India has a few dozen government monitoring stations per city, and they go
                 quiet for days at a time.{" "}
                 <Link href="/petition" className="font-medium text-blue-700 underline">
                   Back the case for measuring street by street
@@ -704,7 +936,7 @@ export default function TrendsScreen() {
             </div>
           ) : (
             <TrendsChart
-              series={historySeries}
+              series={historyShown}
               unit={unit}
               solidLabel="Measured"
               showKey={false}
@@ -713,7 +945,10 @@ export default function TrendsScreen() {
           )}
         </div>
         {hRange === 7 && <TapHint />}
+        </>
+        )}
       </section>
+
     </div>
   );
 }

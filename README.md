@@ -189,7 +189,7 @@ Seven GitHub Actions workflows keep the data current. They need
 | `rollup-daily` | daily 05:00 UTC | Collapse raw readings into `readings_daily` |
 | `forecast-nightly` | daily 05:30 UTC | Seven days ahead per station, with bias correction |
 | `forecast-refit` | monthly | Refit climatology, alphas, diurnal shape, modes |
-| `prune-raw` | weekly | Enforce 30-day raw retention |
+| `prune-raw` | daily | Delete raw readings older than 16 days, only for days whose daily summary verifies |
 | `bootstrap-weekly` | weekly | Re-sync the station manifest |
 
 Order matters: the rollup must finish before the forecast runs, which is why
@@ -229,7 +229,7 @@ The table holds an event name and one short token, and nothing else: no question
 text, no place, no IP, no session or device identifier. That is stricter than
 required and deliberate — but it means you can only ever ask for **totals over a
 window**, never "how many different people" or "did they come back". Rows are
-pruned after 90 days by the weekly job.
+pruned after 90 days by the daily prune job.
 
 It is a public write endpoint, so treat the numbers as a floor rather than a
 measurement.
@@ -261,6 +261,8 @@ The app uses the **India National Air Quality Index (NAQI)** scale by default �
 The **US EPA** scale is also supported and can be selected via the `scale` argument on any AQI utility function. EPA has six differently-defined bands (Good, Moderate, Unhealthy for Sensitive Groups, Unhealthy, Very Unhealthy, Hazardous) with different breakpoints, so the same pollutant concentration produces a different composite AQI under each. A future release may expose the scale as a per-user preference.
 
 Composite AQI is computed as the **max of per-pollutant sub-indices** (the standard "worst pollutant wins" approach used by both CPCB and EPA). Each per-pollutant sub-index is a piecewise-linear interpolation between published breakpoints for that pollutant.
+
+**Which pollutants an AQI needs, and what that costs.** An AQI is computed only when **both PM2.5 and PM10** are present (rule `both_pm` in [`lib/daily-quality-config.json`](lib/daily-quality-config.json)). NO2 and SO2 join the maximum when present. CPCB's own minimum is looser: 3 pollutants, one of them PM2.5 or PM10. It is available as the `cpcb` option. We kept `both_pm` because a day without PM10 can understate the AQI badly. The price is coverage. A monitoring station that lacks either PM never gets an AQI of any kind: no daily AQI, no `aqi_value`, no current AQI, no AQI forecast anchor, no hourly AQI. It shows as a hollow AQI dot on the map. For people reading PM2.5, the Home fallback and the AI's `current_aqi` skip it too, because `/api/current` filters by this rule. In the 15 Nov 2026 station list this was 15 of 171 stations: Bengaluru 5/15, Delhi NCR 7/75, Hyderabad 1/13, Chennai 1/8, Mumbai 1/33. Twelve of those 15 would fail CPCB's rule as well. These counts drift as stations come and go. Recount with `python3 scripts/diagnostics/aqi_rule_coverage.py`, which reads only the local station list.
 
 **Above-Severe extrapolation.** CPCB defines the top band as open-ended (e.g. PM2.5 ≥ 250 µg/m³ → AQI ≥ 401) without a published upper limit. We take a specific policy for extreme readings: continue the *slope* of the Very Poor band through Severe and beyond. Concretely, each pollutant's Severe band `c_hi` is set to `c_lo + (Very Poor band width)`, which pins AQI = 500 at exactly that concentration and keeps the AQI curve continuous at the Very Poor / Severe boundary. Values above the Severe threshold extrapolate along the same slope up to a hard cap of 1000 (matching the DB `CHECK` on `readings.aqi_value`). This means a Delhi winter PM2.5 spike of 400 µg/m³ reports as AQI 515, not the capped 500 — because 600 is meaningfully worse than 499 for people making decisions. The relevant `c_hi` numbers and reasoning are in the `_comment` field of [`lib/aqi-config.json`](lib/aqi-config.json).
 

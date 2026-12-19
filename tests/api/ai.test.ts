@@ -23,28 +23,53 @@ import {
   DEFAULT_MODEL,
   undouble,
 } from "@/lib/ai/provider";
-import { resolveLocation, meanAcross } from "@/lib/api/data";
+import {
+  resolveLocation,
+  meanAcross,
+  getForecastMany,
+  averageForecastDays,
+  type MonitorRow,
+} from "@/lib/api/data";
 import { searchNominatim } from "@/lib/api/nominatim";
 
 // Never the real geocoder from a test: no network, no load on a free service.
 // Each test says what the lookup should find; by default, nothing.
 vi.mock("@/lib/api/nominatim", () => ({ searchNominatim: vi.fn(async () => []) }));
 
-/** A Supabase stand-in returning canned rows for the tables we touch. */
+/**
+ * A Supabase stand-in returning canned rows for the tables we touch.
+ *
+ * Filters are ignored, with one exception: the current reading is read from
+ * `monitors` with each station's readings (and their measurements) NESTED in
+ * it (getCurrentMany), so a select naming `readings(` gets every monitor row
+ * with the canned readings and measurements attached.
+ */
 function fakeSupabase(tables: Record<string, unknown[]>) {
-  const builder = (rows: unknown[]) => {
+  const builder = (t: string) => {
+    let columns = "";
     const chain: Record<string, unknown> = {};
     const self = () => chain;
-    for (const m of ["select", "eq", "in", "gt", "gte", "lte", "not", "order", "limit"]) {
+    for (const m of ["eq", "in", "gt", "gte", "lte", "not", "is", "order", "limit", "range"]) {
       chain[m] = vi.fn(self);
     }
+    chain.select = vi.fn((c: string) => ((columns = c ?? ""), chain));
     // Awaiting the builder resolves to the rows, as postgrest-js does.
-    (chain as { then: unknown }).then = (resolve: (v: unknown) => unknown) =>
-      resolve({ data: rows, error: null });
+    (chain as { then: unknown }).then = (resolve: (v: unknown) => unknown) => {
+      let rows = tables[t] ?? [];
+      if (t === "monitors" && columns.includes("readings(")) {
+        const measurements = (tables.measurements ?? []) as { reading_id: string }[];
+        const readings = ((tables.readings ?? []) as { id: string }[]).map((r) => ({
+          ...r,
+          measurements: measurements.filter((m) => m.reading_id === r.id),
+        }));
+        rows = (rows as Record<string, unknown>[]).map((m) => ({ ...m, readings }));
+      }
+      return resolve({ data: rows, error: null });
+    };
     return chain;
   };
   return {
-    from: (t: string) => builder(tables[t] ?? []),
+    from: (t: string) => builder(t),
     // nearest_monitors, as the RPC returns it: canned under that name.
     rpc: async () => ({ data: tables.nearest_monitors ?? [], error: null }),
   } as never;
@@ -234,6 +259,159 @@ describe("tool executors", () => {
     const out = await executeTool(supabase, "forecast", { location: "Anand Vihar" });
     const days = out.days as { mode: string }[];
     expect(days[0].mode).toBe("seasonal_normal");
+  });
+
+  it("forecast gives the same numbers as the app's chart, leaving out a seasonal-only station", async () => {
+    // Two Delhi stations for the same two days. a1 has a real forecast; a2
+    // only has the seasonal estimate (the long-run average for the date). The
+    // app's chart (averageForecastDays) leaves a2 out, so the city number is
+    // a1's alone -- 200, not the 300 that averaging both used to give here.
+    // A fitted hourly shape makes the hourly curve non-trivial, so it is
+    // compared too.
+    const row = (monitor_id: string, target_date: string, value: number, mode: string) => ({
+      monitor_id,
+      pollutant: "aqi",
+      target_date,
+      horizon_days: 1,
+      value,
+      band_p50: null,
+      band_p80: null,
+      mode,
+      model: mode === "seasonal_normal" ? "climatology" : "blend",
+      based_on_date: mode === "seasonal_normal" ? null : "2099-01-01",
+      data_age_days: mode === "seasonal_normal" ? null : 1,
+      computed_at: null,
+    });
+    const tables = {
+      monitors: DELHI_MONITORS,
+      forecast_daily: [
+        row("a1", "2099-01-02", 200, "forecast"),
+        row("a1", "2099-01-03", 180, "outlook"),
+        row("a2", "2099-01-02", 400, "seasonal_normal"),
+        row("a2", "2099-01-03", 420, "seasonal_normal"),
+      ],
+      diurnal_shape: Array.from({ length: 24 }, (_, hour) => ({
+        city: "Delhi",
+        pollutant: "aqi",
+        month: 1,
+        hour,
+        ratio: hour < 12 ? 1.2 : 0.8,
+      })),
+    };
+
+    const out = await executeTool(fakeSupabase(tables), "forecast", { location: "Delhi NCR", days: 2 });
+    const tool = out.days as { date: string; value: number; mode: string; hourly: (number | null)[]; band_label: string }[];
+
+    // What the app's /api/forecast route computes from the same rows.
+    const monitors = DELHI_MONITORS as MonitorRow[];
+    const byStation = await getForecastMany(fakeSupabase(tables), monitors, "aqi", 2);
+    const app = averageForecastDays(
+      monitors.map((m) => ({ monitor: { ...m, distance_km: 0 }, days: byStation.get(m.id) ?? [] })),
+      2,
+      "aqi",
+    )!;
+
+    expect(out.stations_used).toBe(1); // a2 was left out
+    expect(tool.map((d) => d.value)).toEqual([200, 180]);
+    expect(tool.map((d) => d.value)).toEqual(app.value.map((d) => d.value));
+    expect(tool.map((d) => d.date)).toEqual(app.value.map((d) => d.target_date));
+    expect(tool.map((d) => d.mode)).toEqual(app.value.map((d) => d.mode));
+    expect(tool.map((d) => d.band_label)).toEqual(app.value.map((d) => d.band.label));
+    tool.forEach((d, i) => {
+      expect(d.hourly).toEqual(app.value[i].hourly!.map((h) => Math.round(h.value)));
+    });
+  });
+
+  // ── best_hour and rest_of_today use the same averaging (audit N3) ─────────
+  //
+  // One date, two Delhi stations. a1 only has the seasonal estimate; a2 has a
+  // real forecast. The chart leaves a1 out, so the city curve is a2's alone.
+  // a1 is deliberately FIRST: the old code took the first station's mode and
+  // headline, which would have called a real forecast a seasonal estimate.
+  // The hourly shape has a clear low at 15:00 so the curve is not flat.
+  const ONE_DAY_DATE = "2099-01-02";
+  // 04:30 UTC is 10:00 IST on that date: 14 hours of "today" remain.
+  const MORNING_OF_ONE_DAY = new Date(`${ONE_DAY_DATE}T04:30:00Z`);
+  const oneDayTables = () => {
+    const row = (monitor_id: string, value: number, mode: string) => ({
+      monitor_id,
+      pollutant: "aqi",
+      target_date: ONE_DAY_DATE,
+      horizon_days: 1,
+      value,
+      band_p50: null,
+      band_p80: null,
+      mode,
+      model: mode === "seasonal_normal" ? "climatology" : "blend",
+      based_on_date: mode === "seasonal_normal" ? null : "2099-01-01",
+      data_age_days: mode === "seasonal_normal" ? null : 1,
+      computed_at: null,
+    });
+    return {
+      monitors: DELHI_MONITORS,
+      forecast_daily: [row("a1", 400, "seasonal_normal"), row("a2", 200, "forecast")],
+      diurnal_shape: Array.from({ length: 24 }, (_, hour) => ({
+        city: "Delhi",
+        pollutant: "aqi",
+        month: 1,
+        hour,
+        ratio: 0.6 + Math.abs(hour - 15) / 20,
+      })),
+    };
+  };
+  /** What the app's /api/forecast route computes for that day from the same rows. */
+  const appDay = async (opts: { includeToday?: boolean } = {}) => {
+    const monitors = DELHI_MONITORS as MonitorRow[];
+    const byStation = await getForecastMany(fakeSupabase(oneDayTables()), monitors, "aqi", 1, opts);
+    return averageForecastDays(
+      monitors.map((m) => ({ monitor: { ...m, distance_km: 0 }, days: byStation.get(m.id) ?? [] })),
+      1,
+      "aqi",
+    )!;
+  };
+
+  describe("hourly tools on a mix of real and seasonal-only stations", () => {
+    beforeEach(() => {
+      // Only the clock is faked, so promises still resolve normally.
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(MORNING_OF_ONE_DAY);
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("best_hour picks from the app's averaged curve, leaving out the seasonal-only station", async () => {
+      const out = await executeTool(fakeSupabase(oneDayTables()), "best_hour", { location: "Delhi NCR" });
+      const app = (await appDay()).value[0];
+      const appHours = app.hourly!.map((h) => h.value);
+
+      expect(out.stations_used).toBe(1); // a1 was left out
+      expect(out.date).toBe(app.target_date);
+      const hourly = out.hourly as { hour: number; value: number | null }[];
+      expect(hourly.map((h) => h.value)).toEqual(appHours.map((v) => Math.round(v)));
+      expect(out.cleanest_hour_ist).toBe(appHours.indexOf(Math.min(...appHours)));
+      expect(out.cleanest_value).toBe(Math.round(Math.min(...appHours)));
+      expect(out.dirtiest_value).toBe(Math.round(Math.max(...appHours)));
+      // a2 alone: 200 x the shape's lowest ratio (0.6) at 15:00.
+      expect(out.cleanest_value).toBe(120);
+    });
+
+    it("rest_of_today gives the app's day value, curve and mode, leaving out the seasonal-only station", async () => {
+      const out = await executeTool(fakeSupabase(oneDayTables()), "rest_of_today", { location: "Delhi NCR" });
+      const app = (await appDay({ includeToday: true })).value[0];
+
+      expect(out.error).toBeUndefined();
+      expect(out.stations_used).toBe(1);
+      expect(out.day_value).toBe(app.value);
+      expect(out.day_value).toBe(200); // a2 alone, not the 300 of both
+      expect(out.mode).toBe(app.mode);
+      expect(out.mode).not.toBe("seasonal_normal");
+      expect(out.headline).toBe(app.headline);
+      expect(out.data_age_days).toBe(app.data_age_days);
+      const hourly = out.hourly as { hour_ist: number; value: number }[];
+      expect(hourly[0].hour_ist).toBe(10);
+      for (const h of hourly) expect(h.value).toBe(app.hourly![h.hour_ist].value);
+    });
   });
 });
 
@@ -492,16 +670,6 @@ describe("the current reading must be able to carry an AQI (AQI rule)", () => {
 describe("AI city history ignores days too few stations reported", () => {
   // The 18 Oct 2026 case: one Mumbai station had a complete day and read 297
   // against ~60 elsewhere; the AI charted it as a city-wide spike.
-  const counting = (n: number) =>
-    ({
-      from: () => {
-        const chain: Record<string, unknown> = {};
-        for (const m of ["select", "eq", "is"]) chain[m] = () => chain;
-        (chain as { then: unknown }).then = (resolve: (v: unknown) => unknown) =>
-          resolve({ count: n, error: null });
-        return chain;
-      },
-    }) as never;
   const day = (date: string, mean: number) =>
     ({ date, mean, min: mean, max: mean, count: 96, source: "openaq" });
   const perStation = [
@@ -510,19 +678,24 @@ describe("AI city history ignores days too few stations reported", () => {
     [day("2026-10-17", 65)],
     [day("2026-10-17", 58)],
   ];
+  // The location carries the city's whole pool (33 stations here), which is
+  // what the 10% is taken of: ceil(3.3) = 4 must report.
+  const pool = Array.from({ length: 33 }, (_, i) => ({
+    id: `m${i}`, name: `S${i}`, city: "Mumbai", latitude: 19, longitude: 72.8,
+  }));
   const loc = (kind: "city" | "point") =>
-    ({ kind, city: "Mumbai", label: "Mumbai", monitors: [] }) as never;
+    ({ kind, city: "Mumbai", label: "Mumbai", monitors: pool }) as never;
 
   it("drops a city day resting on one station (33 monitors -> needs 4)", async () => {
     const { wellCoveredHistory } = await import("@/lib/ai/tools");
-    const got = await wellCoveredHistory(counting(33), loc("city"), perStation);
+    const got = await wellCoveredHistory(loc("city"), perStation);
     expect(new Set(got.rows.map((r) => r.date))).toEqual(new Set(["2026-10-17"]));
     expect(got.daysDropped).toBe(1);
   });
 
   it("keeps every day for a neighbourhood, as Trends does", async () => {
     const { wellCoveredHistory } = await import("@/lib/ai/tools");
-    const got = await wellCoveredHistory(counting(33), loc("point"), perStation);
+    const got = await wellCoveredHistory(loc("point"), perStation);
     expect(got.daysDropped).toBe(0);
     expect(got.rows).toHaveLength(5);
   });
